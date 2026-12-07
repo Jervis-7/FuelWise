@@ -1,8 +1,4 @@
-/* FuelWise: analytics.js
-   Screen 5: Data Processing & Analytics. */
 'use strict';
-
-/* ---- Analytics ---- */
 function vAnalytics() {
   const months = monthsAll(),
     m = months.includes(ui.anaMonth) ? ui.anaMonth : months[months.length - 1];
