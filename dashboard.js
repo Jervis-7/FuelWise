@@ -1,4 +1,3 @@
-/* FuelWise: dashboard.js
    Screen 2: Dashboard. */
 'use strict';
 
