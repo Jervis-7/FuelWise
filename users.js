@@ -1,102 +1,93 @@
-/* FuelWise: users.js
-   Screen 9: User Management (Admin). */
+/* FuelWise backend: user management (Admin only).
+   POST  /api/users              { name, email, role, password }
+   PUT   /api/users/:id          { name, email, role, password? }   password is optional (reset)
+   PATCH /api/users/:id/active   { active }
+   Passwords are hashed by PostgreSQL (crypt + bcrypt). They are never returned. */
 'use strict';
 
-/* ---- Users ---- */
-function vUsers() {
-  const me = cur();
-  return (
-    '<section class="card flush mb"><div class="scroll"><table><thead><tr><th>Name</th><th>Email</th><th>Role</th><th>Status</th><th class="r">Actions</th></tr></thead><tbody>' +
-    db.users
-      .map(
-        (u) =>
-          '<tr><td><div style="display:flex;align-items:center;gap:12px"><span class="avatar sm">' +
-          initials(u.name) +
-          '</span><span class="s">' +
-          esc(u.name) +
-          (u.id === me.id ? ' <span class="muted xs">(you)</span>' : '') +
-          '</span></div></td><td style="color:var(--text-2)">' +
-          esc(u.email) +
-          '</td><td>' +
-          badge(u.role) +
-          '</td><td>' +
-          badge(u.active ? 'Active' : 'Inactive', u.active ? 'ok' : '') +
-          '</td>' +
-          '<td><div class="acts"><button class="ibtn" data-act="userEdit" data-id="' +
-          u.id +
-          '" aria-label="Edit ' +
-          esc(u.name) +
-          '">' +
-          ic('edit', 16) +
-          '</button><button class="ibtn ' +
-          (u.active ? 'bad' : '') +
-          '" data-act="userToggle" data-id="' +
-          u.id +
-          '" aria-label="' +
-          (u.active ? 'Deactivate ' : 'Activate ') +
-          esc(u.name) +
-          '"' +
-          (u.id === me.id ? ' disabled style="opacity:.4;cursor:not-allowed"' : '') +
-          '>' +
-          ic(u.active ? 'power' : 'check', 16) +
-          '</button></div></td></tr>',
-      )
-      .join('') +
-    '</tbody></table></div></section>' +
-    '<section class="row" aria-label="Role permissions">' +
-    [
-      ['Admin', 'Full access, including user accounts, roles and system settings.'],
-      [
-        'Manager',
-        'Manages vehicles, views analytics, forecasts and scenarios, and generates reports.',
-      ],
-      ['Staff', 'Records fuel transactions and views vehicle records.'],
-    ]
-      .map(
-        (r) =>
-          '<div class="card" style="flex:1 1 220px"><h2 style="font-size:15px;margin-bottom:6px">' +
-          r[0] +
-          '</h2><p class="sm muted" style="line-height:1.55">' +
-          r[1] +
-          '</p></div>',
-      )
-      .join('') +
-    '</section>'
+const router = require('express').Router();
+const db = require('../db');
+const { requireAuth, requireRole } = require('../auth');
+const { wrap, bad, str, oneOf, idParam, isEmail, HttpError, ROLES } = require('../util');
+const sql = require('../sql');
+
+router.use(requireAuth, requireRole('Admin'));
+
+const activeAdmins = async () =>
+  Number(
+    (await db.query(`SELECT count(*) AS n FROM users WHERE role = 'Admin' AND is_active`)).rows[0]
+      .n,
   );
-}
-const toolsUsers = () =>
-  '<button class="btn primary" data-act="userAdd">' + ic('plus', 16, 2.2) + 'Add User</button>';
-function userModal(id) {
-  const u = id
-    ? db.users.find((x) => x.id === id)
-    : { name: '', email: '', role: 'Staff', active: true };
-  openModal(
-    id ? 'Edit user' : 'Add user',
-    '<form id="userForm" data-sub="userSave" data-id="' +
-      (id || '') +
-      '" class="stack" novalidate><div class="fgrid">' +
-      field(
-        'Full name',
-        'ufName',
-        '<input class="inp" id="ufName" value="' + esc(u.name) + '" autocomplete="off">',
-      ) +
-      field(
-        'Email',
-        'ufEmail',
-        '<input class="inp" id="ufEmail" type="email" value="' +
-          esc(u.email) +
-          '" autocomplete="off">',
-      ) +
-      field('Role', 'ufRole', sel('ufRole', ['Admin', 'Manager', 'Staff'], u.role)) +
-      field(
-        id ? 'New password <small>(optional)</small>' : 'Password',
-        'ufPw',
-        '<input class="inp" id="ufPw" type="text" autocomplete="off" placeholder="' +
-          (id ? 'Leave blank to keep current' : 'At least 6 characters') +
-          '">',
-      ) +
-      '</div><p class="err" id="mErr" role="alert" hidden></p><div class="fact" style="border:0;padding:0"><button type="button" class="btn ghost" data-act="closeModal">Cancel</button><button class="btn primary" type="submit">' +
-      (id ? 'Save changes' : 'Add user') +
-      '</button></div></form>',
-  );
-}
+
+const common = (b) => {
+  const email = str(b.email, 'Email', 120).toLowerCase();
+  if (!isEmail(email)) throw bad('Enter a valid email address.');
+  return { name: str(b.name, 'Full name', 80), email, role: oneOf(b.role, ROLES, 'Role') };
+};
+const emailTaken = async (email, exceptId) =>
+  (await db.query('SELECT 1 FROM users WHERE email = $1 AND id <> $2', [email, exceptId])).rows
+    .length > 0;
+
+router.post(
+  '/',
+  wrap(async (req, res) => {
+    const u = common(req.body);
+    const pw = typeof req.body.password === 'string' ? req.body.password : '';
+    if (pw.length < 6) throw bad('Choose a password with at least 6 characters.');
+    if (await emailTaken(u.email, 0))
+      throw new HttpError(409, 'That email already has an account.');
+    const ins = await db.query(
+      `INSERT INTO users (full_name, email, password_hash, role)
+       VALUES ($1, $2, crypt($3, gen_salt('bf', 10)), $4) RETURNING id`,
+      [u.name, u.email, pw, u.role],
+    );
+    const { rows } = await db.query(sql.USERS + ' WHERE id = $1', [ins.rows[0].id]);
+    res.status(201).json(rows[0]);
+  }),
+);
+
+router.put(
+  '/:id',
+  wrap(async (req, res) => {
+    const id = idParam(req.params.id);
+    const u = common(req.body);
+    const pw = typeof req.body.password === 'string' ? req.body.password : '';
+    if (pw && pw.length < 6) throw bad('The new password needs at least 6 characters.');
+    const cur = (
+      await db.query('SELECT role::text AS role, is_active FROM users WHERE id = $1', [id])
+    ).rows[0];
+    if (!cur) throw new HttpError(404, 'User not found.');
+    if (cur.role === 'Admin' && cur.is_active && u.role !== 'Admin' && (await activeAdmins()) < 2)
+      throw bad('Keep at least one active Admin.');
+    if (await emailTaken(u.email, id))
+      throw new HttpError(409, 'That email already has an account.');
+    await db.query(
+      `UPDATE users SET full_name = $2, email = $3, role = $4,
+              password_hash = CASE WHEN $5 = '' THEN password_hash ELSE crypt($5, gen_salt('bf', 10)) END
+        WHERE id = $1`,
+      [id, u.name, u.email, u.role, pw],
+    );
+    const { rows } = await db.query(sql.USERS + ' WHERE id = $1', [id]);
+    res.json(rows[0]);
+  }),
+);
+
+router.patch(
+  '/:id/active',
+  wrap(async (req, res) => {
+    const id = idParam(req.params.id);
+    const active = req.body.active === true;
+    if (id === req.user.id) throw bad('You cannot change your own status.');
+    const cur = (
+      await db.query('SELECT role::text AS role, is_active FROM users WHERE id = $1', [id])
+    ).rows[0];
+    if (!cur) throw new HttpError(404, 'User not found.');
+    if (!active && cur.role === 'Admin' && cur.is_active && (await activeAdmins()) < 2)
+      throw bad('Keep at least one active Admin.');
+    await db.query('UPDATE users SET is_active = $2 WHERE id = $1', [id, active]);
+    const { rows } = await db.query(sql.USERS + ' WHERE id = $1', [id]);
+    res.json(rows[0]);
+  }),
+);
+
+module.exports = router;

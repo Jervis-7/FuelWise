@@ -1,190 +1,80 @@
-/* FuelWise: transactions.js
-   Screen 4: Fuel Transaction Recording. */
+/* FuelWise backend: fuel transactions.
+   POST   /api/transactions       any logged-in user   { vehicleId, date, fuelType, liters, price, odometer, ref, notes }
+   DELETE /api/transactions/:id   Admin and Manager
+   total_cost is calculated by the database; a database trigger also rejects future dates,
+   inactive vehicles and odometer readings lower than the vehicle's earlier ones. */
 'use strict';
 
-/* ---- Fuel transactions ---- */
-function txLastHtml(vid) {
-  const l = db.transactions
-    .filter((t) => t.vehicleId === vid)
-    .sort(byDateDesc)
-    .slice(0, 3);
-  return l.length
-    ? l
-        .map(
-          (t) =>
-            '<div class="kv"><span>' +
-            fmtShort(t.date) +
-            ' · ' +
-            fmtL(t.liters) +
-            '</span><b>' +
-            peso(t.total, 2) +
-            '</b></div>',
-        )
-        .join('')
-    : '<p class="muted sm">No fuel records yet for this vehicle.</p>';
-}
-function txHist() {
-  let l = db.transactions
-    .filter(
-      (t) =>
-        (!ui.txHistVeh || t.vehicleId === ui.txHistVeh) &&
-        (!ui.txHistMonth || t.date.slice(0, 7) === ui.txHistMonth),
-    )
-    .sort(byDateDesc);
-  const per = 10,
-    pages = Math.max(1, Math.ceil(l.length / per));
-  if (ui.txPage > pages) ui.txPage = pages;
-  const sl = l.slice((ui.txPage - 1) * per, ui.txPage * per),
-    d = can('txDelete');
-  return (
-    '<div class="scroll">' +
-    (l.length
-      ? '<table class="compact"><thead><tr><th>Date</th><th>Vehicle</th><th>Fuel</th><th class="r">Liters</th><th class="r">₱ / L</th><th class="r">Total</th><th class="r">Odometer</th><th>Recorded by</th>' +
-        (d ? '<th class="r"></th>' : '') +
-        '</tr></thead><tbody>' +
-        sl
-          .map((t) => {
-            return (
-              '<tr><td>' +
-              fmtDate(t.date) +
-              '</td><td>' +
-              esc(vehLabel(t.vehicleId)) +
-              '</td><td>' +
-              t.fuelType +
-              '</td><td class="r">' +
-              round1(t.liters).toLocaleString('en-US') +
-              '</td><td class="r">' +
-              t.price.toFixed(2) +
-              '</td><td class="r s">' +
-              peso(t.total, 2) +
-              '</td><td class="r">' +
-              (t.odometer != null ? fmtNum(t.odometer) + ' km' : '—') +
-              '</td><td>' +
-              esc(t.byName || '—') +
-              '</td>' +
-              (d
-                ? '<td class="r"><button class="ibtn bad" data-act="txDel" data-id="' +
-                  t.id +
-                  '" aria-label="Delete transaction">' +
-                  ic('trash', 16) +
-                  '</button></td>'
-                : '') +
-              '</tr>'
-            );
-          })
-          .join('') +
-        '</tbody></table>'
-      : empty('No transactions found', 'Change the filters or record a new fuel transaction.')) +
-    '</div>' +
-    (l.length
-      ? '<div class="tfoot"><span>' +
-        l.length +
-        ' transaction' +
-        (l.length === 1 ? '' : 's') +
-        '</span>' +
-        pager(ui.txPage, l.length, per, 'txPage') +
-        '</div>'
-      : '')
-  );
-}
-function vTransactions() {
-  const vs = db.vehicles.filter((v) => v.active);
-  if (!vs.length)
-    return (
-      '<div class="card">' +
-      empty('No active vehicles', 'Add or activate a vehicle before recording fuel.') +
-      '</div>'
+const router = require('express').Router();
+const db = require('../db');
+const { requireAuth, requireRole } = require('../auth');
+const {
+  wrap,
+  bad,
+  positive,
+  oneOf,
+  optStr,
+  idParam,
+  isNum,
+  HttpError,
+  FUEL_TYPES,
+} = require('../util');
+const sql = require('../sql');
+
+router.use(requireAuth);
+
+router.post(
+  '/',
+  wrap(async (req, res) => {
+    const b = req.body;
+    const vehicleId = idParam(b.vehicleId);
+    const date = typeof b.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(b.date) ? b.date : null;
+    if (!date) throw bad('Choose the date of the fill-up.');
+    const fuelType = oneOf(b.fuelType, FUEL_TYPES, 'Fuel type');
+    const liters = positive(b.liters, 'Liters');
+    const price = positive(b.price, 'Price per liter');
+    let odometer = null;
+    if (b.odometer !== null && b.odometer !== undefined && b.odometer !== '') {
+      if (!isNum(b.odometer) || Number(b.odometer) < 0 || !Number.isInteger(Number(b.odometer)))
+        throw bad('The odometer reading must be a whole number, zero or more.');
+      odometer = Number(b.odometer);
+    }
+    const veh = await db.query('SELECT is_active FROM vehicles WHERE id = $1', [vehicleId]);
+    if (!veh.rows.length) throw bad('Choose a vehicle.');
+    if (!veh.rows[0].is_active)
+      throw bad('That vehicle is inactive and cannot receive new fuel transactions.');
+
+    const ins = await db.query(
+      `INSERT INTO fuel_transactions
+         (vehicle_id, recorded_by, txn_date, fuel_type, liters, price_per_liter, odometer_km, reference_no, notes)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id`,
+      [
+        vehicleId,
+        req.user.id,
+        date,
+        fuelType,
+        liters,
+        price,
+        odometer,
+        optStr(b.ref, 60) || null,
+        optStr(b.notes) || null,
+      ],
     );
-  const vid = vs.find((v) => v.id === ui.txVeh) ? ui.txVeh : vs[0].id;
-  ui.txVeh = vid;
-  const v = vehById(vid),
-    lo = lastOdo(vid);
-  return (
-    '<div class="row mb"><form id="txForm" data-sub="txSave" class="card lg stack" style="flex:2 1 460px;gap:22px" novalidate><h2 class="lg">Add Fuel Transaction</h2><div class="fgrid">' +
-    field(
-      'Vehicle',
-      'txVehSel',
-      sel(
-        'txVehSel',
-        vs.map((x) => [x.id, x.plate + ' · ' + x.name]),
-        vid,
-        'data-chg="txVeh"',
-      ),
-    ) +
-    field(
-      'Date',
-      'txDate',
-      '<input class="inp" id="txDate" type="date" value="' +
-        todayStr() +
-        '" max="' +
-        todayStr() +
-        '">',
-    ) +
-    field(
-      'Fuel type',
-      'txFuel',
-      sel('txFuel', ['Diesel', 'Gasoline'], v.fuel, 'data-chg="txFuel"'),
-    ) +
-    field(
-      'Liters',
-      'txLiters',
-      '<input class="inp" id="txLiters" type="number" min="0" step="0.01" inputmode="decimal" placeholder="e.g. 100" data-inp="txCalc">',
-    ) +
-    field(
-      'Price per liter (₱)',
-      'txPrice',
-      '<input class="inp" id="txPrice" type="number" min="0" step="0.01" inputmode="decimal" value="' +
-        latestPrice(v.fuel).toFixed(2) +
-        '" data-inp="txCalc">',
-    ) +
-    field(
-      'Total cost (auto-calculated)',
-      'txTotal',
-      '<input class="inp" id="txTotal" value="₱0.00" readonly>',
-    ) +
-    field(
-      'Odometer reading (km) <small>(optional)</small>',
-      'txOdo',
-      '<input class="inp" id="txOdo" type="number" min="0" step="1" inputmode="numeric" placeholder="' +
-        (lo != null ? 'Last: ' + fmtNum(lo) : 'e.g. 25000') +
-        '">',
-    ) +
-    field(
-      'Reference no. <small>(optional)</small>',
-      'txRef',
-      '<input class="inp" id="txRef" placeholder="e.g. OR-000458" autocomplete="off">',
-    ) +
-    '</div>' +
-    field(
-      'Notes <small>(optional)</small>',
-      'txNotes',
-      '<textarea class="inp" id="txNotes" rows="3" placeholder="Add notes"></textarea>',
-    ) +
-    '<p class="err" id="txErr" role="alert" hidden></p><div class="fact"><a class="btn ghost" href="#dashboard">Cancel</a><button class="btn primary" type="submit">Save transaction</button></div></form>' +
-    '<aside class="stack" style="flex:1 1 280px;min-width:0"><div class="card navy"><p class="sm" style="color:var(--side-text)">Transaction summary</p><div class="big" id="txSumTotal">₱0.00</div><div class="rule"><div class="kv"><span>Vehicle</span><b id="txSumVeh">' +
-    esc(v.plate) +
-    '</b></div><div class="kv"><span>Volume</span><b id="txSumL">0 L</b></div><div class="kv"><span>Rate</span><b id="txSumP">' +
-    peso(latestPrice(v.fuel), 2) +
-    ' / L</b></div></div></div>' +
-    '<div class="card stack" style="gap:14px"><h2 style="font-size:15px">Last entries for this vehicle</h2><div id="txLast" class="stack" style="gap:12px">' +
-    txLastHtml(vid) +
-    '</div></div></aside></div>' +
-    '<section class="card flush"><div style="padding:20px 20px 0"><div class="card-head"><h2>Transaction History</h2></div><div class="toolbar"><label class="sr" for="txHistVeh">Vehicle</label>' +
-    sel(
-      'txHistVeh',
-      [['', 'All vehicles']].concat(db.vehicles.map((x) => [x.id, x.plate])),
-      ui.txHistVeh,
-      'data-chg="txHist"',
-    ) +
-    '<label class="sr" for="txHistMonth">Month</label>' +
-    sel(
-      'txHistMonth',
-      [['', 'All months']].concat(monthOpts()),
-      ui.txHistMonth,
-      'data-chg="txHist"',
-    ) +
-    '</div></div><div id="txHist">' +
-    txHist() +
-    '</div></section>'
-  );
-}
+    const { rows } = await db.query(sql.TRANSACTIONS + ' WHERE t.id = $1', [ins.rows[0].id]);
+    res.status(201).json(rows[0]);
+  }),
+);
+
+router.delete(
+  '/:id',
+  requireRole('Admin', 'Manager'),
+  wrap(async (req, res) => {
+    const del = await db.query('DELETE FROM fuel_transactions WHERE id = $1 RETURNING id', [
+      idParam(req.params.id),
+    ]);
+    if (!del.rows.length) throw new HttpError(404, 'Transaction not found.');
+    res.json({ ok: true });
+  }),
+);
+
+module.exports = router;
